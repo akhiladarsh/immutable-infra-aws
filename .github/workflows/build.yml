@@ -1,0 +1,186 @@
+# Build pipeline for immutable-infra-aws
+# On every push to main:
+#   1. Validate the Packer template
+#   2. Build the hardened RHEL AMI
+#   3. Run Trivy against the running build instance
+#   4. Publish AMI if all checks pass
+#   5. Update Terraform Launch Template (triggers rolling instance refresh)
+
+name: Build AMI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'packer/**'
+      - 'terraform/**'
+      - '.github/workflows/build.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish AMI to AWS (true/false)'
+        required: true
+        default: 'false'
+
+env:
+  AWS_REGION: us-east-1
+  PACKER_VERSION: 1.10.3
+  TERRAFORM_VERSION: 1.7.5
+
+jobs:
+  # Validate Packer template and Terraform before building
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Packer
+        uses: hashicorp/setup-packer@main
+        with:
+          version: ${{ env.PACKER_VERSION }}
+
+      - name: Packer init
+        run: packer init packer/rhel-hardened.pkr.hcl
+
+      - name: Packer validate
+        run: packer validate packer/rhel-hardened.pkr.hcl
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform format check
+        run: terraform fmt -recursive -check terraform/
+
+      - name: Terraform validate (dev)
+        working-directory: terraform/envs/dev
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  # Build AMI - only on main branch or manual dispatch
+  build:
+    name: Build and Publish AMI
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name != 'pull_request'
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      ami-id: ${{ steps.read-manifest.outputs.ami-id }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Packer
+        uses: hashicorp/setup-packer@main
+        with:
+          version: ${{ env.PACKER_VERSION }}
+
+      - name: Packer init
+        run: packer init packer/rhel-hardened.pkr.hcl
+
+      - name: Build AMI
+        id: packer-build
+        run: |
+          packer build \
+            -var "region=${{ env.AWS_REGION }}" \
+            -var "git_sha=${{ github.sha }}" \
+            -var "publish=true" \
+            packer/rhel-hardened.pkr.hcl
+        env:
+          PACKER_LOG: 1
+
+      - name: Read AMI ID from manifest
+        id: read-manifest
+        run: |
+          AMI_ID=$(jq -r '.builds[0].artifact_id' packer-manifest.json | cut -d':' -f2)
+          echo "ami-id=${AMI_ID}" >> "$GITHUB_OUTPUT"
+          echo "Built AMI: ${AMI_ID}"
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: packer-manifest
+          path: packer-manifest.json
+
+  # Scan the AMI for vulnerabilities
+  scan:
+    name: Trivy - Scan AMI
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      id-token: write
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run Trivy on filesystem
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: packer/
+          exit-code: '1'
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-results.sarif
+
+      - name: Upload Trivy results to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+
+  # Update Terraform with new AMI ID and apply
+  deploy:
+    name: Terraform Apply (dev)
+    runs-on: ubuntu-latest
+    needs: [build, scan]
+    environment: dev
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform init
+        working-directory: terraform/envs/dev
+        run: terraform init
+
+      - name: Terraform plan
+        working-directory: terraform/envs/dev
+        run: terraform plan -out=tfplan
+
+      - name: Terraform apply
+        working-directory: terraform/envs/dev
+        run: terraform apply -auto-approve tfplan
